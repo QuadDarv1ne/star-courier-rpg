@@ -1,0 +1,32 @@
+# Конфигурация деплоя Star Courier на Netlify (https://netlify.com).
+# Next.js распознаётся автоматически: OpenNext adapter ставит SSR и
+# Route Handlers на Netlify Functions без явных плагинов.
+# Переменные окружения задаются в дашборде (Site settings → Environment
+# variables): TURSO_DATABASE_URL, TURSO_AUTH_TOKEN, AI_CHAT_MODEL,
+# AI_VISION_MODEL, ADMIN_TOKEN.
+
+[build]
+  # Миграции Turso применяются перед сборкой: скрипт идемпотентен
+  # (учёт в _prisma_migrations) и пропускается без TURSO_DATABASE_URL.
+  command = "npm run db:turso:migrate && npm run build"
+  publish = ".next"
+
+[build.environment]
+  NODE_VERSION = "22"
+  # Триггер для next.config.ts: отключает output:"standalone" (Netlify не нужен).
+  NETLIFY = "true"
+
+# Музыка и статика не меняются — кэш на год (дублирует headers из
+# next.config.ts, т.к. на Netlify заголовки из next.config применяются
+# только к функциям).
+[[headers]]
+  for = "/music/*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"
+
+[[headers]]
+  for = "/logo.svg"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"
+
+# API-роуты остаются Next.js Route Handlers: /api, /api/analytics, /api/chat.

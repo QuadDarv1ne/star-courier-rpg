@@ -101,14 +101,14 @@ npm run build
 npm start
 ```
 
-## Деплой на Vercel (серверлесс, ветка `vercel`)
+## Деплой на Netlify (серверлесс, ветка `netlify`)
 
 На серверлесс-платформах локальный SQLite-файл недоступен для записи, поэтому используется [Turso](https://turso.tech) (libSQL over HTTP, есть бесплатный tier):
 
 1. Создайте БД: `turso db create star-courier` → `turso db show star-courier` (URL) → `turso db tokens create star-courier` (токен).
-2. В Vercel задайте переменные: `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` (и `AI_CHAT_MODEL`/`AI_VISION_MODEL` при желании).
+2. Переменные окружения (Site settings → Environment variables): `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` (и `AI_CHAT_MODEL`/`AI_VISION_MODEL` при желании).
 3. Примените миграции один раз локально: `TURSO_DATABASE_URL=... TURSO_AUTH_TOKEN=... npm run db:turso:migrate`.
-4. `vercel --prod` или подключите репозиторий в дашборде — build-команда из `vercel.json` применит миграции Turso перед сборкой автоматически.
+4. `netlify deploy --prod` или подключите репозиторий в дашборде, ветка `netlify`. Build-команда из `netlify.toml` применит миграции Turso перед сборкой автоматически; Next.js распознаётся платформой сам (OpenNext adapter встроен).
 
 Код слоя данных универсален (`src/lib/db.ts`): есть `TURSO_DATABASE_URL` → Turso через driver adapter `@prisma/adapter-libsql`; нет → обычный SQLite-файл.
 
