@@ -49,7 +49,7 @@ npm run dev
 
 ### База данных (аналитика и админка)
 
-Prisma использует SQLite, путь берётся из `DATABASE_URL`. Файл `.env` не попадает в git, поэтому создайте его локально:
+Prisma использует SQLite, путь берётся из `DATABASE_URL`. Файл `.env` не попадает в git, шаблон — в `.env.example`:
 
 ```bash
 # .env
@@ -85,12 +85,32 @@ cp .z-ai-config.example .z-ai-config       # Unix
 
 Если `.z-ai-config` отсутствует, `/api/chat` отвечает `503` с текстом «AI-провайдер не настроен» — чат не заработает сам собой, нужен ключ.
 
+### AI-модели (лёгкие по умолчанию)
+
+Чат экипажа использует легковесные GLM-модели — дешёвые и быстрые, чего достаточно для ролевого чата:
+
+- **Текстовый чат**: `glm-4.5-air` (env `AI_CHAT_MODEL`)
+- **Распознавание фото**: `glm-4.5v` (env `AI_VISION_MODEL`)
+
+Модель меняется через переменные окружения без правки кода — см. `.env.example`. Если провайдер не знает такую модель, задайте другую (например `glm-4.7-flash`).
+
 ## Сборка
 
 ```bash
 npm run build
 npm start
 ```
+
+## Деплой на Vercel (серверлесс, ветка `vercel`)
+
+На серверлесс-платформах локальный SQLite-файл недоступен для записи, поэтому используется [Turso](https://turso.tech) (libSQL over HTTP, есть бесплатный tier):
+
+1. Создайте БД: `turso db create star-courier` → `turso db show star-courier` (URL) → `turso db tokens create star-courier` (токен).
+2. В Vercel задайте переменные: `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` (и `AI_CHAT_MODEL`/`AI_VISION_MODEL` при желании).
+3. Примените миграции один раз локально: `TURSO_DATABASE_URL=... TURSO_AUTH_TOKEN=... npm run db:turso:migrate`.
+4. `vercel --prod` или подключите репозиторий в дашборде — build-команда из `vercel.json` применит миграции Turso перед сборкой автоматически.
+
+Код слоя данных универсален (`src/lib/db.ts`): есть `TURSO_DATABASE_URL` → Turso через driver adapter `@prisma/adapter-libsql`; нет → обычный SQLite-файл.
 
 ## Управление
 

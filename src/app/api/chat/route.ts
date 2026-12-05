@@ -2,6 +2,13 @@ import { NextRequest, NextResponse } from "next/server";
 import ZAI from "z-ai-web-dev-sdk";
 import { CHARACTERS } from "@/game/data/characters";
 
+// Легковесные модели по умолчанию (дешёвые и быстрые — чат-ролевка не требует
+// флагманского reasoning). Меняются через env без правки кода:
+//   AI_CHAT_MODEL   — текстовый чат  (по умолчанию glm-4.5-air)
+//   AI_VISION_MODEL — распознавание фото (по умолчанию glm-4.5v)
+const CHAT_MODEL = process.env.AI_CHAT_MODEL || "glm-4.5-air";
+const VISION_MODEL = process.env.AI_VISION_MODEL || "glm-4.5v";
+
 // Build a system prompt that defines the character's personality for the AI
 function buildSystemPrompt(characterId: string, saveContext?: { chapter?: number; relationship?: number }): string {
   const ch = CHARACTERS.find((c) => c.id === characterId);
@@ -161,6 +168,7 @@ export async function POST(req: NextRequest) {
       // latest user message, but allows string content for system + history.
       // Cast the body to any because the SDK's strict type doesn't handle mixed content shapes.
       const completion = await (zai.chat.completions.createVision as any)({
+        model: VISION_MODEL,
         messages: visionMessages,
         thinking: { type: "disabled" },
       });
@@ -186,6 +194,7 @@ export async function POST(req: NextRequest) {
     // Try streaming first
     try {
       const stream = await (zai.chat.completions.create as any)({
+        model: CHAT_MODEL,
         messages,
         stream: true,
         thinking: { type: "disabled" },
@@ -250,6 +259,7 @@ export async function POST(req: NextRequest) {
 
     // Fallback: non-streaming chat
     const completion = await zai.chat.completions.create({
+      model: CHAT_MODEL,
       messages,
       thinking: { type: "disabled" },
     });

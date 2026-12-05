@@ -1,7 +1,9 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  output: "standalone",
+  // standalone — для VM-деплоя (Fly.io и пр.). На Vercel сборку ведёт
+  // собственный Next.js builder: standalone ему не нужен, отключаем по env.
+  output: process.env.VERCEL ? undefined : "standalone",
   typescript: { ignoreBuildErrors: true },
   reactStrictMode: false,
   // Next.js matches only the hostname of the Origin/Referer header here:
