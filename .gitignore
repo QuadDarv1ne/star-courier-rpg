@@ -46,8 +46,8 @@ prisma/dev.db-journal
 *.tsbuildinfo
 next-env.d.ts
 local-*
-.claude
-.z-ai-config
+.env
+
 *.log
 dev.log
 dev.out.log

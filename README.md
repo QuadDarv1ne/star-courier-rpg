@@ -17,7 +17,7 @@
 - **100 статей кодекса**, включая 24 философские медитации
 - **21 разговор экипажа** (banter)
 - **8 записей журнала капитана** (2 flag-gated alt entries)
-- **AI чат** с экипажем через z-ai-web-dev-sdk
+- AI-чат с NPC через Groq (или любой OpenAI-совместимый API)
 
 ## Технологии
 
@@ -73,26 +73,41 @@ npm run db:push
 
 ### AI-чат с экипажем
 
-Чат ходит в Z.AI через `z-ai-web-dev-sdk`. SDK читает `baseUrl` и `apiKey` из файла `.z-ai-config`, ища его в порядке: каталог проекта → домашний каталог → `/etc`. Файл тоже не в git, шаблон — в `.z-ai-config.example`:
+`/api/chat` обращается к любому OpenAI-совместимому API через обычный `fetch` (без SDK). По умолчанию настроен [Groq](https://groq.com) — самый быстрый бесплатный tier. Ключ кладётся в `.env` (файл не в git, шаблон — `.env.example`):
 
 ```bash
-# скопировать и вписать свой ключ
-copy .z-ai-config.example .z-ai-config     # Windows
-cp .z-ai-config.example .z-ai-config       # Unix
+AI_API_KEY="gsk_..."                                   # ключ с console.groq.com/keys
+AI_BASE_URL="https://api.groq.com/openai/v1"           # можно не указывать
+AI_CHAT_MODEL="llama-3.1-8b-instant"                   # можно не указывать
+AI_VISION_MODEL="meta-llama/llama-4-scout-17b-16e-instruct"
 ```
 
-`baseUrl` должен включать версию API (`https://api.z.ai/api/paas/v4`) — SDK сам допишет `/chat/completions`. Ключ создаётся в кабинете Z.AI («API Keys»). На превью-платформе space-z.ai этот файл предоставляет само окружение.
-
-Если `.z-ai-config` отсутствует, `/api/chat` отвечает `503` с текстом «AI-провайдер не настроен» — чат не заработает сам собой, нужен ключ.
+Без `AI_API_KEY` `/api/chat` отвечает `503` с текстом «AI-провайдер не настроен» — чат не заработает сам собой, нужен ключ.
 
 ### AI-модели (лёгкие по умолчанию)
 
-Чат экипажа использует легковесные GLM-модели — дешёвые и быстрые, чего достаточно для ролевого чата:
+Чат экипажа использует легковесные модели — дешёвые и быстрые, чего достаточно для ролевого чата:
 
-- **Текстовый чат**: `glm-4.5-air` (env `AI_CHAT_MODEL`)
-- **Распознавание фото**: `glm-4.5v` (env `AI_VISION_MODEL`)
+- **Текстовый чат**: `llama-3.1-8b-instant` (env `AI_CHAT_MODEL`) — ~200 токенов/с на Groq
+- **Распознавание фото**: `meta-llama/llama-4-scout-17b-16e-instruct` (env `AI_VISION_MODEL`)
 
-Модель меняется через переменные окружения без правки кода — см. `.env.example`. Если провайдер не знает такую модель, задайте другую (например `glm-4.7-flash`).
+Провайдер и модель меняются переменными окружения без правки кода. Ответы стримятся, так что даже длинный текст появляется мгновенно.
+
+**Fallback-цепочка**: если основной провайдер недоступен (ошибка сети, лимит, 5xx), код автоматически пробует `AI2_*`, затем `AI3_*`. Так чат продолжает работать, даже когда один из бесплатных сервисов лежит. Достаточно указать несколько ключей:
+
+```bash
+AI_API_KEY="gsk_..."           # Groq — основной
+AI2_API_KEY="..."              # Gemini — резерв
+AI3_API_KEY="sk-or-..."        # OpenRouter — второй резерв
+```
+
+Бесплатные ключи:
+
+| Провайдер | Где ключ | `AI_BASE_URL` | `AI_CHAT_MODEL` |
+| --- | --- | --- | --- |
+| Groq | [console.groq.com/keys](https://console.groq.com/keys) | `https://api.groq.com/openai/v1` | `llama-3.1-8b-instant` |
+| Google Gemini | [aistudio.google.com/apikey](https://aistudio.google.com/apikey) | `https://generativelanguage.googleapis.com/v1beta/openai` | `gemini-2.0-flash-001` |
+| OpenRouter | [openrouter.ai/keys](https://openrouter.ai/settings/keys) | `https://openrouter.ai/api/v1` | `meta-llama/llama-3.1-8b-instruct:free` |
 
 ## Сборка
 
@@ -106,7 +121,7 @@ npm start
 На серверлесс-платформах локальный SQLite-файл недоступен для записи, поэтому используется [Turso](https://turso.tech) (libSQL over HTTP, есть бесплатный tier):
 
 1. Создайте БД: `turso db create star-courier` → `turso db show star-courier` (URL) → `turso db tokens create star-courier` (токен).
-2. Переменные окружения (Site settings → Environment variables): `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` (и `AI_CHAT_MODEL`/`AI_VISION_MODEL` при желании).
+2. Переменные окружения (Site settings → Environment variables): `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `AI_API_KEY` (резервные провайдеры — по желанию, см. `.env.example`).
 3. Примените миграции один раз локально: `TURSO_DATABASE_URL=... TURSO_AUTH_TOKEN=... npm run db:turso:migrate`.
 4. `netlify deploy --prod` или подключите репозиторий в дашборде, ветка `netlify`. Build-команда из `netlify.toml` применит миграции Turso перед сборкой автоматически; Next.js распознаётся платформой сам (OpenNext adapter встроен).
 

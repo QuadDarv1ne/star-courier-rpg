@@ -24,7 +24,7 @@ import { ACHIEVEMENTS } from "@/game/data/achievements";
 import type { Achievement } from "@/game/types";
 import { crossfadeToTrack } from "@/lib/audio";
 
-// Lazy-load ChatScreen (650 lines, uses z-ai-web-dev-sdk) — only loads when user opens chat
+// Lazy-load ChatScreen (650 lines, heavy) — only loads when user opens chat
 const ChatScreen = lazy(() => import("@/components/game/ChatScreen").then((m) => ({ default: m.ChatScreen })));
 
 // Map screen names to music track indices — returns -1 for screens that shouldn't change music
