@@ -1,13 +1,60 @@
 import { NextRequest, NextResponse } from "next/server";
-import ZAI from "z-ai-web-dev-sdk";
 import { CHARACTERS } from "@/game/data/characters";
 
-// Легковесные модели по умолчанию (дешёвые и быстрые — чат-ролевка не требует
-// флагманского reasoning). Меняются через env без правки кода:
-//   AI_CHAT_MODEL   — текстовый чат  (по умолчанию glm-4.5-air)
-//   AI_VISION_MODEL — распознавание фото (по умолчанию glm-4.5v)
-const CHAT_MODEL = process.env.AI_CHAT_MODEL || "glm-4.5-air";
-const VISION_MODEL = process.env.AI_VISION_MODEL || "glm-4.5v";
+/**
+ * Чат экипажа — универсальный OpenAI-совместимый клиент.
+ *
+ * Код поддерживает несколько провайдеров: если основной недоступен,
+ * автоматически пробует следующие (fallback-цепочка).
+ *
+ * Основные переменные (используются по умолчанию):
+ *   AI_API_KEY      — ключ первого провайдера (обязателен)
+ *   AI_BASE_URL     — base URL первого провайдера
+ *   AI_CHAT_MODEL   — модель для текстового чата
+ *   AI_VISION_MODEL — модель для фото
+ *
+ * Альтернативные провайдеры (fallback):
+ *   AI2_API_KEY / AI2_BASE_URL / AI2_CHAT_MODEL / AI2_VISION_MODEL
+ *   AI3_API_KEY / AI3_BASE_URL / AI3_CHAT_MODEL / AI3_VISION_MODEL
+ *
+ * По умолчанию:
+ *   1) Groq — https://api.groq.com/openai/v1 | llama-3.1-8b-instant
+ *      (14 400 запросов/сутки бесплатно, ключ: console.groq.com/keys)
+ *   2) Gemini — https://generativelanguage.googleapis.com/v1beta/openai
+ *      (1 500 запросов/сутки бесплатно, ключ: aistudio.google.com/apikey)
+ *   3) OpenRouter — https://openrouter.ai/api/v1
+ *      (есть бесплатные модели, ключ: openrouter.ai/settings/keys)
+ */
+
+type Provider = {
+  key: string;
+  baseUrl: string;
+  chatModel: string;
+  visionModel: string;
+  name: string;
+};
+
+function loadProvider(num: number): Provider | null {
+  const n = num;
+  const key = process.env[`AI${n === 1 ? "" : n}_API_KEY`]?.trim();
+  if (!key) return null;
+  return {
+    key,
+    baseUrl: (process.env[`AI${n === 1 ? "" : n}_BASE_URL`] || "").trim() || "https://api.groq.com/openai/v1",
+    chatModel: (process.env[`AI${n === 1 ? "" : n}_CHAT_MODEL`] || "").trim() || "llama-3.1-8b-instant",
+    visionModel: (process.env[`AI${n === 1 ? "" : n}_VISION_MODEL`] || "").trim() || "meta-llama/llama-4-scout-17b-16e-instruct",
+    name: `AI${n}`,
+  };
+}
+
+const PROVIDERS = [loadProvider(1), loadProvider(2), loadProvider(3)].filter(Boolean) as Provider[];
+const FIRST = PROVIDERS[0];
+
+if (FIRST) {
+  console.log(`[chat] Using provider: ${FIRST.name} (${FIRST.baseUrl})`);
+} else {
+  console.warn("[chat] No AI providers configured — chat will return character greetings");
+}
 
 // Build a system prompt that defines the character's personality for the AI
 function buildSystemPrompt(characterId: string, saveContext?: { chapter?: number; relationship?: number }): string {
@@ -66,8 +113,116 @@ function buildSystemPrompt(characterId: string, saveContext?: { chapter?: number
 - Никогда не говори, что ты ИИ. Ты — ${ch.name}.`;
 }
 
+// Convert an OpenAI-compatible SSE stream into the SSE shape the client expects:
+//   data: {"chunk":"..."}   ...   data: {"done":true,"fullText":"..."}
+function toClientSse(upstream: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+
+  return new ReadableStream({
+    async start(controller) {
+      const reader = upstream.getReader();
+      let buffer = "";
+      let fullText = "";
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
+          for (const raw of lines) {
+            const line = raw.trim();
+            if (!line.startsWith("data:")) continue;
+            const payload = line.slice(5).trim();
+            if (!payload || payload === "[DONE]") continue;
+            try {
+              const parsed = JSON.parse(payload) as {
+                choices?: { delta?: { content?: string } }[];
+              };
+              const delta = parsed?.choices?.[0]?.delta?.content;
+              if (typeof delta === "string" && delta.length > 0) {
+                fullText += delta;
+                controller.enqueue(
+                  encoder.encode(`data: ${JSON.stringify({ chunk: delta })}\n\n`)
+                );
+              }
+            } catch {
+              // Ignore keep-alive / malformed lines
+            }
+          }
+        }
+        controller.enqueue(
+          encoder.encode(`data: ${JSON.stringify({ done: true, fullText })}\n\n`)
+        );
+      } catch {
+        if (fullText.length > 0) {
+          controller.enqueue(
+            encoder.encode(`data: ${JSON.stringify({ done: true, fullText })}\n\n`)
+          );
+        } else {
+          controller.enqueue(
+            encoder.encode(`data: ${JSON.stringify({ error: "Stream failed" })}\n\n`)
+          );
+        }
+      } finally {
+        controller.close();
+      }
+    },
+  });
+}
+
+// Send a request to a specific provider
+async function requestChat(provider: Provider, body: Record<string, unknown>): Promise<Response> {
+  return fetch(`${provider.baseUrl}/chat/completions`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${provider.key}`,
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(45_000),
+  });
+}
+
+// Try providers in order; return first success or last error
+async function tryProviders<P extends Provider>(
+  providers: P[],
+  buildBody: (p: P) => Record<string, unknown>,
+  ok: (res: Response, p: P) => boolean
+): Promise<{ result: Response; provider: P } | { error: string; lastProvider: string }> {
+  let lastProvider = "";
+  let lastError = "";
+  for (const p of providers) {
+    lastProvider = p.name;
+    try {
+      const res = await requestChat(p, buildBody(p));
+      if (ok(res, p)) return { result: res, provider: p };
+      const detail = await res.text().catch(() => "");
+      console.error(`${p.name} failed: ${res.status} ${detail.slice(0, 200)}`);
+      lastError = `Provider ${p.name}: ${res.status}`;
+    } catch (e) {
+      console.error(`${p.name} error:`, e);
+      lastError = `${p.name}: ${e instanceof Error ? e.message : String(e)}`;
+    }
+  }
+  return { error: lastError, lastProvider };
+}
+
 export async function POST(req: NextRequest) {
   try {
+    if (PROVIDERS.length === 0) {
+      return NextResponse.json(
+        {
+          ok: false,
+          configMissing: true,
+          error:
+            "AI-провайдер не настроен: задайте AI_API_KEY (бесплатный ключ Groq — console.groq.com/keys) и перезапустите деплой",
+        },
+        { status: 503 }
+      );
+    }
+
     const body = await req.json();
     const { characterId, message, history, saveContext, image, imageCaption } = body as {
       characterId: string;
@@ -116,21 +271,17 @@ export async function POST(req: NextRequest) {
     }
 
     // Sanitize history — keep last 12 turns max
-    const trimmedHistory = Array.isArray(history)
-      ? history.slice(-12).filter(
-          (m) =>
-            m &&
-            (m.role === "user" || m.role === "assistant") &&
-            typeof m.content === "string" &&
-            m.content.length <= 2000
-        )
-      : [];
-
-    const zai = await ZAI.create();
+    const trimmedHistory = (Array.isArray(history) ? history.slice(-12) : []).filter(
+      (m): m is { role: "user" | "assistant"; content: string } =>
+        !!m &&
+        (m.role === "user" || m.role === "assistant") &&
+        typeof m.content === "string" &&
+        m.content.length <= 2000
+    );
 
     const systemPrompt = buildSystemPrompt(characterId, saveContext);
 
-    // If image is attached, use vision (VLM) endpoint with multi-part content
+    // ── Vision path: image attached ─────────────────────────────────────────
     if (image) {
       const captionText = imageCaption
         ? `${message || ""} [Капитан прислал фото: ${imageCaption}]`.trim()
@@ -139,44 +290,38 @@ export async function POST(req: NextRequest) {
       const visionSystemHint =
         " Капитан прислал тебе изображение. Опиши, что ты видишь, и прокомментируй это в своём характере — коротко, 1-3 предложения. Если на фото что-то личное/романтическое и ваши отношения близкие — отреагируй соответственно.";
 
-      const finalSystemPrompt = systemPrompt + visionSystemHint;
+      const visionResult = await tryProviders(
+        PROVIDERS,
+        (p) => ({
+          model: p.visionModel,
+          messages: [
+            { role: "system", content: systemPrompt + visionSystemHint },
+            ...trimmedHistory,
+            {
+              role: "user",
+              content: [
+                { type: "text", text: captionText },
+                { type: "image_url", image_url: { url: image } },
+              ],
+            },
+          ],
+          temperature: 0.8,
+          max_tokens: 400,
+        }),
+        (res) => res.ok
+      );
 
-      const userContent: Array<
-        | { type: "text"; text: string }
-        | { type: "image_url"; image_url: { url: string } }
-      > = [
-        { type: "text", text: captionText },
-        { type: "image_url", image_url: { url: image } },
-      ];
-
-      // Vision API requires content to be an array of { type, ... } items
-      const visionMessages: Array<{
-        role: "assistant" | "user";
-        content:
-          | string
-          | Array<
-              | { type: "text"; text: string }
-              | { type: "image_url"; image_url: { url: string } }
-            >;
-      }> = [
-        { role: "assistant", content: finalSystemPrompt },
-        ...trimmedHistory,
-        { role: "user", content: userContent },
-      ];
-
-      // Vision API requires content to be an array of { type, ... } items for the
-      // latest user message, but allows string content for system + history.
-      // Cast the body to any because the SDK's strict type doesn't handle mixed content shapes.
-      const completion = await (zai.chat.completions.createVision as any)({
-        model: VISION_MODEL,
-        messages: visionMessages,
-        thinking: { type: "disabled" },
-      });
-
-      const response = completion.choices[0]?.message?.content;
-      if (response && response.trim().length > 0) {
-        return NextResponse.json({ ok: true, response, fallback: false });
+      if ("result" in visionResult && visionResult.result.ok) {
+        const data = await visionResult.result.json() as {
+          choices?: { message?: { content?: string } }[];
+        };
+        const text = data?.choices?.[0]?.message?.content;
+        if (text && text.trim().length > 0) {
+          return NextResponse.json({ ok: true, response: text, fallback: false });
+        }
       }
+
+      // Graceful degradation: keep the scene alive with the character's greeting
       return NextResponse.json({
         ok: true,
         response: character.chatGreeting,
@@ -184,116 +329,68 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // Regular text-only chat — use streaming for better UX
-    const messages: { role: "assistant" | "user"; content: string }[] = [
-      { role: "assistant", content: systemPrompt },
-      ...trimmedHistory,
-      { role: "user", content: message },
-    ];
-
-    // Try streaming first
-    try {
-      const stream = await (zai.chat.completions.create as any)({
-        model: CHAT_MODEL,
-        messages,
+    // ── Text path: streaming, with provider fallback ─────────────────────────
+    const textResult = await tryProviders(
+      PROVIDERS,
+      (p) => ({
+        model: p.chatModel,
+        messages: [
+          { role: "system", content: systemPrompt },
+          ...trimmedHistory,
+          { role: "user", content: message },
+        ],
+        temperature: 0.8,
+        max_tokens: 500,
         stream: true,
-        thinking: { type: "disabled" },
+      }),
+      (res) => res.ok && !!res.body
+    );
+
+    if ("result" in textResult && textResult.result.ok && textResult.result.body) {
+      return new Response(toClientSse(textResult.result.body), {
+        headers: {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache",
+          Connection: "keep-alive",
+        },
       });
-
-      // If we got a ReadableStream, return it as SSE
-      if (stream && typeof stream.getReader === "function") {
-        const encoder = new TextEncoder();
-        const readable = new ReadableStream({
-          async start(controller) {
-            const reader = stream.getReader();
-            const decoder = new TextDecoder();
-            let fullText = "";
-            try {
-              while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                const chunk = decoder.decode(value, { stream: true });
-                fullText += chunk;
-                // Send chunk as SSE
-                controller.enqueue(encoder.encode(`data: ${JSON.stringify({ chunk })}\n\n`));
-              }
-              // Send final
-              controller.enqueue(
-                encoder.encode(`data: ${JSON.stringify({ done: true, fullText })}\n\n`)
-              );
-            } catch (e) {
-              // If streaming fails, try to send what we have
-              if (fullText.length > 0) {
-                controller.enqueue(
-                  encoder.encode(`data: ${JSON.stringify({ done: true, fullText })}\n\n`)
-                );
-              } else {
-                controller.enqueue(
-                  encoder.encode(`data: ${JSON.stringify({ error: "Stream failed" })}\n\n`)
-                );
-              }
-            } finally {
-              controller.close();
-            }
-          },
-        });
-
-        return new Response(readable, {
-          headers: {
-            "Content-Type": "text/event-stream",
-            "Cache-Control": "no-cache",
-            Connection: "keep-alive",
-          },
-        });
-      }
-
-      // If stream wasn't a ReadableStream, fall back to non-streaming
-      // (stream variable may have the full response object instead of a ReadableStream)
-      const streamResponse = (stream as any)?.choices?.[0]?.message?.content;
-      if (streamResponse && streamResponse.trim().length > 0) {
-        return NextResponse.json({ ok: true, response: streamResponse, fallback: false });
-      }
-    } catch (streamErr) {
-      console.error("Streaming failed, falling back:", streamErr);
     }
 
-    // Fallback: non-streaming chat
-    const completion = await zai.chat.completions.create({
-      model: CHAT_MODEL,
-      messages,
-      thinking: { type: "disabled" },
+    // ── Non-streaming fallback across providers ─────────────────────────────
+    const nostreamResult = await tryProviders(
+      PROVIDERS,
+      (p) => ({
+        model: p.chatModel,
+        messages: [
+          { role: "system", content: systemPrompt },
+          ...trimmedHistory,
+          { role: "user", content: message },
+        ],
+        temperature: 0.8,
+        max_tokens: 500,
+      }),
+      (res) => res.ok
+    );
+
+    if ("result" in nostreamResult && nostreamResult.result.ok) {
+      const data = await nostreamResult.result.json() as {
+        choices?: { message?: { content?: string } }[];
+      };
+      const text = data?.choices?.[0]?.message?.content;
+      if (text && text.trim().length > 0) {
+        return NextResponse.json({ ok: true, response: text, fallback: false });
+      }
+    }
+
+    // Last resort: character's canned greeting so the UI never dead-ends
+    return NextResponse.json({
+      ok: true,
+      response: character.chatGreeting,
+      fallback: true,
     });
-
-    const response = completion.choices[0]?.message?.content;
-
-    if (!response || response.trim().length === 0) {
-      // Fallback: character's chatGreeting or a generic line
-      return NextResponse.json({
-        ok: true,
-        response: character.chatGreeting,
-        fallback: true,
-      });
-    }
-
-    return NextResponse.json({ ok: true, response, fallback: false });
   } catch (e) {
     console.error("Chat API error:", e);
     const detail = e instanceof Error ? e.message : String(e);
-
-    // The SDK reads baseUrl/apiKey from a git-ignored .z-ai-config file, so this
-    // failure means the provider was never configured on this machine — it will
-    // not fix itself on retry, so report it as a distinct, actionable status.
-    if (detail.includes("Configuration file not found") || detail.includes(".z-ai-config")) {
-      return NextResponse.json(
-        {
-          ok: false,
-          configMissing: true,
-          error:
-            "AI-провайдер не настроен: создайте .z-ai-config (шаблон — в .z-ai-config.example)",
-        },
-        { status: 503 }
-      );
-    }
 
     return NextResponse.json(
       {
