@@ -1,6 +1,10 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
+  experimental: {
+    // Помечает проект как прошедший security-апгрейд Next.js (16.4.3 → 16.5.1).
+    agentUpgrade: "security",
+  },
   // standalone — для VM-деплоя (Fly.io и пр.). На Netlify сборку ведёт
   // OpenNext adapter платформы: standalone ему не нужен, отключаем по env.
   output:
