@@ -7,8 +7,13 @@ import { CHARACTERS } from "@/game/data/characters";
  * Код поддерживает несколько провайдеров: если основной недоступен,
  * автоматически пробует следующие (fallback-цепочка).
  *
- * Основные переменные (используются по умолчанию):
- *   AI_API_KEY      — ключ первого провайдера (обязателен)
+ * ── Работает без настройки ──────────────────────────────────────────
+ * Если не задан ни один ключ, используется Pollinations — бесплатный
+ * OpenAI-совместимый API без ключа (https://text.pollinations.ai/openai).
+ * Лёгкая модель, достаточная для ролевого чата. Чат работает из коробки.
+ *
+ * ── С ключом (быстрее и надёжнее) ──────────────────────────────────
+ *   AI_API_KEY      — ключ первого провайдера
  *   AI_BASE_URL     — base URL первого провайдера
  *   AI_CHAT_MODEL   — модель для текстового чата
  *   AI_VISION_MODEL — модель для фото
@@ -17,13 +22,11 @@ import { CHARACTERS } from "@/game/data/characters";
  *   AI2_API_KEY / AI2_BASE_URL / AI2_CHAT_MODEL / AI2_VISION_MODEL
  *   AI3_API_KEY / AI3_BASE_URL / AI3_CHAT_MODEL / AI3_VISION_MODEL
  *
- * По умолчанию:
- *   1) Groq — https://api.groq.com/openai/v1 | llama-3.1-8b-instant
- *      (14 400 запросов/сутки бесплатно, ключ: console.groq.com/keys)
- *   2) Gemini — https://generativelanguage.googleapis.com/v1beta/openai
- *      (1 500 запросов/сутки бесплатно, ключ: aistudio.google.com/apikey)
- *   3) OpenRouter — https://openrouter.ai/api/v1
- *      (есть бесплатные модели, ключ: openrouter.ai/settings/keys)
+ * Заданы ключи → они идут первыми, Pollinations всегда в конце цепочки.
+ * Без ключей → Pollinations — единственный (и достаточный) провайдер.
+ *
+ * Бесплатные ключи: Groq (console.groq.com/keys), Gemini (aistudio.google.com/apikey),
+ * OpenRouter (openrouter.ai/settings/keys).
  */
 
 type Provider = {
@@ -32,29 +35,41 @@ type Provider = {
   chatModel: string;
   visionModel: string;
   name: string;
+  keyless?: boolean;
 };
 
 function loadProvider(num: number): Provider | null {
   const n = num;
-  const key = process.env[`AI${n === 1 ? "" : n}_API_KEY`]?.trim();
+  const prefix = `AI${n === 1 ? "" : n}`;
+  const key = process.env[`${prefix}_API_KEY`]?.trim();
   if (!key) return null;
   return {
     key,
-    baseUrl: (process.env[`AI${n === 1 ? "" : n}_BASE_URL`] || "").trim() || "https://api.groq.com/openai/v1",
-    chatModel: (process.env[`AI${n === 1 ? "" : n}_CHAT_MODEL`] || "").trim() || "llama-3.1-8b-instant",
-    visionModel: (process.env[`AI${n === 1 ? "" : n}_VISION_MODEL`] || "").trim() || "meta-llama/llama-4-scout-17b-16e-instruct",
-    name: `AI${n}`,
+    baseUrl: (process.env[`${prefix}_BASE_URL`] || "").trim() || "https://api.groq.com/openai/v1",
+    chatModel: (process.env[`${prefix}_CHAT_MODEL`] || "").trim() || "llama-3.1-8b-instant",
+    visionModel: (process.env[`${prefix}_VISION_MODEL`] || "").trim() || "meta-llama/llama-4-scout-17b-16e-instruct",
+    name: prefix,
   };
 }
 
-const PROVIDERS = [loadProvider(1), loadProvider(2), loadProvider(3)].filter(Boolean) as Provider[];
-const FIRST = PROVIDERS[0];
+// Keyless fallback — always available, no signup required.
+const POLLINATIONS: Provider = {
+  key: "none",
+  baseUrl: "https://text.pollinations.ai/openai",
+  chatModel: "openai",
+  visionModel: "openai",
+  name: "Pollinations",
+  keyless: true,
+};
 
-if (FIRST) {
-  console.log(`[chat] Using provider: ${FIRST.name} (${FIRST.baseUrl})`);
-} else {
-  console.warn("[chat] No AI providers configured — chat will return character greetings");
-}
+const KEYED = [loadProvider(1), loadProvider(2), loadProvider(3)].filter(Boolean) as Provider[];
+const PROVIDERS: Provider[] = [...KEYED, POLLINATIONS];
+
+console.log(
+  `[chat] Providers (in order): ${PROVIDERS.map((p) => p.name).join(" → ")}${
+    KEYED.length === 0 ? " (no API keys — running keyless via Pollinations)" : ""
+  }`
+);
 
 // Build a system prompt that defines the character's personality for the AI
 function buildSystemPrompt(characterId: string, saveContext?: { chapter?: number; relationship?: number }): string {
@@ -211,18 +226,6 @@ async function tryProviders<P extends Provider>(
 
 export async function POST(req: NextRequest) {
   try {
-    if (PROVIDERS.length === 0) {
-      return NextResponse.json(
-        {
-          ok: false,
-          configMissing: true,
-          error:
-            "AI-провайдер не настроен: задайте AI_API_KEY (бесплатный ключ Groq — console.groq.com/keys) и перезапустите деплой",
-        },
-        { status: 503 }
-      );
-    }
-
     const body = await req.json();
     const { characterId, message, history, saveContext, image, imageCaption } = body as {
       characterId: string;
@@ -290,8 +293,11 @@ export async function POST(req: NextRequest) {
       const visionSystemHint =
         " Капитан прислал тебе изображение. Опиши, что ты видишь, и прокомментируй это в своём характере — коротко, 1-3 предложения. Если на фото что-то личное/романтическое и ваши отношения близкие — отреагируй соответственно.";
 
+      // Vision needs a keyed provider — the keyless fallback doesn't accept images.
+      const visionProviders = PROVIDERS.filter((p) => !p.keyless);
+
       const visionResult = await tryProviders(
-        PROVIDERS,
+        visionProviders,
         (p) => ({
           model: p.visionModel,
           messages: [
@@ -343,7 +349,8 @@ export async function POST(req: NextRequest) {
         max_tokens: 500,
         stream: true,
       }),
-      (res) => res.ok && !!res.body
+      // Only accept a real SSE stream; a JSON body means "no streaming" → fall through.
+      (res) => res.ok && !!res.body && (res.headers.get("content-type") || "").includes("event-stream")
     );
 
     if ("result" in textResult && textResult.result.ok && textResult.result.body) {

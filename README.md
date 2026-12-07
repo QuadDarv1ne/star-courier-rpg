@@ -73,7 +73,11 @@ npm run db:push
 
 ### AI-чат с экипажем
 
-`/api/chat` обращается к любому OpenAI-совместимому API через обычный `fetch` (без SDK). По умолчанию настроен [Groq](https://groq.com) — самый быстрый бесплатный tier. Ключ кладётся в `.env` (файл не в git, шаблон — `.env.example`):
+`/api/chat` обращается к любому OpenAI-совместимому API через обычный `fetch` (без SDK).
+
+**Чат работает из коробки, без ключа.** Если не задан ни один `AI_API_KEY`, используется [Pollinations](https://pollinations.ai) — бесплатный OpenAI-совместимый API без регистрации (текст + стриминг). Лёгкой модели там достаточно для ролевого разговора с экипажем.
+
+Чтобы чат был быстрее и стабильнее, добавьте ключ(и) в `.env` (файл не в git, шаблон — `.env.example`). Заданные ключи идут первыми, Pollinations остаётся запасным:
 
 ```bash
 AI_API_KEY="gsk_..."                                   # ключ с console.groq.com/keys
@@ -82,29 +86,30 @@ AI_CHAT_MODEL="llama-3.1-8b-instant"                   # можно не ука�
 AI_VISION_MODEL="meta-llama/llama-4-scout-17b-16e-instruct"
 ```
 
-Без `AI_API_KEY` `/api/chat` отвечает `503` с текстом «AI-провайдер не настроен» — чат не заработает сам собой, нужен ключ.
-
 ### AI-модели (лёгкие по умолчанию)
 
 Чат экипажа использует легковесные модели — дешёвые и быстрые, чего достаточно для ролевого чата:
 
-- **Текстовый чат**: `llama-3.1-8b-instant` (env `AI_CHAT_MODEL`) — ~200 токенов/с на Groq
-- **Распознавание фото**: `meta-llama/llama-4-scout-17b-16e-instruct` (env `AI_VISION_MODEL`)
+- **Текстовый чат** (с ключом): `llama-3.1-8b-instant` на Groq — ~200 токенов/с
+- **Текстовый чат** (без ключа): модель Pollinations — работает сразу
+- **Распознавание фото**: `meta-llama/llama-4-scout-17b-16e-instruct` (нужен ключ; Pollinations фото не принимает)
 
 Провайдер и модель меняются переменными окружения без правки кода. Ответы стримятся, так что даже длинный текст появляется мгновенно.
 
-**Fallback-цепочка**: если основной провайдер недоступен (ошибка сети, лимит, 5xx), код автоматически пробует `AI2_*`, затем `AI3_*`. Так чат продолжает работать, даже когда один из бесплатных сервисов лежит. Достаточно указать несколько ключей:
+**Fallback-цепочка**: код пробует `AI_*` → `AI2_*` → `AI3_*` → Pollinations. Если основной провайдер недоступен (ошибка сети, лимит, 5xx), чат автоматически переключается на следующий и в крайнем случае отвечает без ИИ — но не падает. Достаточно указать несколько ключей:
 
 ```bash
 AI_API_KEY="gsk_..."           # Groq — основной
 AI2_API_KEY="..."              # Gemini — резерв
 AI3_API_KEY="sk-or-..."        # OpenRouter — второй резерв
+# Pollinations — без ключа, всегда в конце цепочки
 ```
 
 Бесплатные ключи:
 
 | Провайдер | Где ключ | `AI_BASE_URL` | `AI_CHAT_MODEL` |
 | --- | --- | --- | --- |
+| Pollinations | не нужен | `https://text.pollinations.ai/openai` | `openai` |
 | Groq | [console.groq.com/keys](https://console.groq.com/keys) | `https://api.groq.com/openai/v1` | `llama-3.1-8b-instant` |
 | Google Gemini | [aistudio.google.com/apikey](https://aistudio.google.com/apikey) | `https://generativelanguage.googleapis.com/v1beta/openai` | `gemini-2.0-flash-001` |
 | OpenRouter | [openrouter.ai/keys](https://openrouter.ai/settings/keys) | `https://openrouter.ai/api/v1` | `meta-llama/llama-3.1-8b-instruct:free` |
