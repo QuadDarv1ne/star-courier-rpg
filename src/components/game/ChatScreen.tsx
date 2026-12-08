@@ -6,7 +6,7 @@ import { useGame } from "@/game/store";
 import { CHARACTERS, getCharacter, relationshipStatus } from "@/game/data/characters";
 import { Button } from "@/components/ui/button";
 
-import { ArrowLeft, Send, Trash2, Users, Heart, Download, ImagePlus, X, MessageCircle, Lightbulb, Camera } from "lucide-react";
+import { ArrowLeft, Send, Trash2, Users, Heart, Download, ImagePlus, X, MessageCircle, Lightbulb, Camera, Square, Copy, Check, RefreshCcw } from "lucide-react";
 import { playSound } from "@/lib/audio";
 import { EmojiPicker } from "@/components/game/EmojiPicker";
 import { compressImage, estimateBase64Size, formatBytes } from "@/lib/image-compress";
@@ -19,27 +19,52 @@ export function ChatScreen() {
   const chatSelectedId = useGame((s) => s.chatSelectedId);
   const setChatSelected = useGame((s) => s.setChatSelected);
   const chatLoading = useGame((s) => s.chatLoading);
+  const stopChatGeneration = useGame((s) => s.stopChatGeneration);
+  const resendLastChatMessage = useGame((s) => s.resendLastChatMessage);
 
   const [input, setInput] = useState("");
   /** Pending image attachment (base64 data URL) */
   const [pendingImage, setPendingImage] = useState<string | null>(null);
   const [pendingImageCaption, setPendingImageCaption] = useState<string>("");
   const [imageCompressing, setImageCompressing] = useState(false);
+  /** id of the message whose text was just copied (for the ✓ feedback) */
+  const [copiedId, setCopiedId] = useState<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  /** True while the user is scrolled away from the bottom — disables auto-scroll stickiness */
+  const stickToBottomRef = useRef(true);
+  /** Counter for copy feedback timeout */
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const selectedChar = useMemo(
     () => (chatSelectedId ? getCharacter(chatSelectedId) ?? null : null),
     [chatSelectedId]
   );
 
-  // Auto-scroll to bottom when messages change
+  // Smart auto-scroll: follow new messages only when the user is near the bottom
   useEffect(() => {
-    if (!scrollRef.current) return;
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    const el = scrollRef.current;
+    if (!el) return;
+    const onScroll = () => {
+      const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+      stickToBottomRef.current = distance < 80;
+    };
+    el.addEventListener("scroll", onScroll, { passive: true });
+    return () => el.removeEventListener("scroll", onScroll);
+  }, []);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !stickToBottomRef.current) return;
+    el.scrollTop = el.scrollHeight;
   }, [save?.chatHistory, chatSelectedId, chatLoading]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   // Focus input when selecting a character
   useEffect(() => {
@@ -256,7 +281,40 @@ export function ChatScreen() {
 
   const handleBack = () => {
     playSound("ui_click");
+    // Reset scroll stickiness + copy feedback when switching character
+    stickToBottomRef.current = true;
+    setCopiedId(null);
     setChatSelected(null);
+  };
+
+  const handleCopyMessage = (idx: number, text: string) => {
+    playSound("ui_click");
+    const done = () => {
+      setCopiedId(idx);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedId(null), 1500);
+    };
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(() => {
+        useGame.getState().pushToast("Не удалось скопировать", "bad");
+      });
+    } else {
+      // Fallback for older browsers / non-secure contexts
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand("copy");
+        done();
+      } catch {
+        useGame.getState().pushToast("Не удалось скопировать", "bad");
+      } finally {
+        document.body.removeChild(ta);
+      }
+    }
   };
 
   // Character list view (no character selected)
@@ -304,7 +362,12 @@ export function ChatScreen() {
                 <button
                   key={c.id}
                   onMouseEnter={() => playSound("ui_hover")}
-                  onClick={() => { playSound("ui_click"); setChatSelected(c.id); }}
+                  onClick={() => {
+                    playSound("ui_click");
+                    stickToBottomRef.current = true;
+                    setCopiedId(null);
+                    setChatSelected(c.id);
+                  }}
                   className={`flex items-center gap-3 rounded-md border px-3 py-2 text-left transition-colors ${
                     hasHistory
                       ? "border-amber-400/40 bg-amber-500/10 hover:bg-amber-500/20"
@@ -350,8 +413,8 @@ export function ChatScreen() {
 
   // Chat view (character selected)
   return (
-    <div className="relative z-10 flex h-screen flex-col px-3 py-3 sm:px-6 sm:py-4">
-      <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col">
+    <div className="relative z-10 flex h-dvh flex-col px-3 py-3 sm:px-6 sm:py-4">
+      <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col overflow-hidden">
         {/* Header */}
         <div className="mb-3 flex items-center justify-between gap-2 border-b border-amber-400/15 pb-3">
           <div className="flex min-w-0 items-center gap-2 sm:gap-3">
@@ -435,7 +498,7 @@ export function ChatScreen() {
                 </p>
                 {selectedChar.chatSuggestions.length > 0 && (
                   <div className="mt-4">
-                <p className="mb-2 text-[11px] uppercase tracking-wider text-amber-300/60 font-mono">
+                    <p className="mb-2 text-[11px] uppercase tracking-wider text-amber-300/60 font-mono">
                       Попробуйте спросить:
                     </p>
                     <div className="flex flex-wrap justify-center gap-1.5">
@@ -464,17 +527,18 @@ export function ChatScreen() {
               const hasText = !!m.content && m.content.length > 0;
               const isLastMessage = idx === messages.length - 1;
               const isStreaming = !isUser && isLastMessage && chatLoading && !hasImage;
+              const isCopied = copiedId === idx;
               return (
                 <motion.div
                   key={idx}
                   initial={{ opacity: 0, y: 12, scale: 0.97 }}
                   animate={{ opacity: 1, y: 0, scale: 1 }}
                   transition={{ duration: 0.3, ease: "easeOut" }}
-                  className={`flex ${isUser ? "justify-end" : "justify-start"}`}
+                  className={`group flex ${isUser ? "justify-end" : "justify-start"}`}
                 >
                   <motion.div
                     whileHover={{ scale: 1.01 }}
-                    className={`max-w-[80%] rounded-lg px-3 py-2 text-sm ${
+                    className={`group relative max-w-[80%] rounded-lg px-3 py-2 text-sm ${
                       isUser
                         ? "bg-amber-500/20 text-amber-100 border border-amber-400/40"
                         : "bg-slate-800/60 text-slate-100 border border-slate-600/40"
@@ -489,7 +553,7 @@ export function ChatScreen() {
                       </div>
                     )}
                     {hasImage && (
-                      <div className={`mb-${hasText ? "2" : "0"} overflow-hidden rounded-md`}>
+                      <div className={hasText ? "mb-2 overflow-hidden rounded-md" : "overflow-hidden rounded-md"}>
                         <img
                           src={m.image}
                           alt={m.imageCaption ?? "Фото"}
@@ -519,7 +583,18 @@ export function ChatScreen() {
                       </div>
                     )}
                     {!isStreaming && (
-                      <div className="mt-1 text-right text-[11px] text-slate-500">
+                      <div className="mt-1 flex items-center justify-end gap-2 text-[11px] text-slate-500">
+                        {/* Copy assistant replies with text */}
+                        {!isUser && hasText && (
+                          <button
+                            onClick={() => handleCopyMessage(idx, m.content)}
+                            aria-label="Скопировать текст сообщения"
+                            title="Скопировать"
+                            className="text-slate-500 transition-colors hover:text-amber-300"
+                          >
+                            {isCopied ? <Check className="size-3 text-emerald-400" /> : <Copy className="size-3" />}
+                          </button>
+                        )}
                         {new Date(m.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
                       </div>
                     )}
@@ -527,6 +602,27 @@ export function ChatScreen() {
                 </motion.div>
               );
             })}
+            {/* Retry last exchange — shown under the latest assistant reply when idle */}
+            {!chatLoading &&
+              chatSelectedId !== null &&
+              messages.length > 0 &&
+              messages[messages.length - 1].role === "assistant" &&
+              messages.some((m) => m.role === "user") && (
+                <div className="flex justify-center">
+                  <button
+                    onClick={() => {
+                      if (chatSelectedId === null) return;
+                      playSound("ui_click");
+                      void resendLastChatMessage(chatSelectedId);
+                    }}
+                    onMouseEnter={() => playSound("ui_hover")}
+                    disabled={chatLoading}
+                    className="flex items-center gap-1.5 rounded-full border border-slate-600/40 bg-slate-800/40 px-3 py-1 text-[11px] text-slate-300 transition-colors hover:border-amber-400/50 hover:bg-slate-700/60 hover:text-amber-100"
+                  >
+                    <RefreshCcw className="size-3" /> Повторить запрос
+                  </button>
+                </div>
+              )}
           </div>
         </div>
 
@@ -599,10 +695,15 @@ export function ChatScreen() {
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
-            placeholder={pendingImage ? "Подпись к фото (необязательно)…" : `Написать ${selectedChar.name}…`}
+            placeholder={
+              chatLoading
+                ? `${selectedChar.name} печатает…`
+                : pendingImage
+                  ? "Подпись к фото (необязательно)…"
+                  : `Написать ${selectedChar.name}…`
+            }
             rows={1}
             maxLength={1000}
-            disabled={chatLoading}
             className="flex-1 resize-none rounded-md border border-slate-600/40 bg-slate-900/60 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-amber-400/60 focus:outline-none disabled:opacity-50"
             style={{ minHeight: "40px", maxHeight: "120px" }}
           />
@@ -618,7 +719,6 @@ export function ChatScreen() {
               fileInputRef.current?.click();
             }}
             onMouseEnter={() => playSound("ui_hover")}
-            disabled={chatLoading}
             aria-label="Прикрепить фото"
             title="Прикрепить фото"
             className="size-10 shrink-0 flex items-center justify-center rounded-md border border-slate-600/40 bg-slate-800/40 text-slate-300 hover:bg-slate-700/60 transition-colors disabled:opacity-30"
@@ -626,19 +726,36 @@ export function ChatScreen() {
             <ImagePlus className="size-4" />
           </button>
 
-          {/* Send button */}
-          <Button
-            variant="ghost"
-            size="icon"
-            onClick={handleSend}
-            onMouseEnter={() => playSound("ui_hover")}
-            disabled={(!input.trim() && !pendingImage) || chatLoading}
-            aria-label="Отправить сообщение"
-            title="Отправить"
-            className="size-10 shrink-0 bg-amber-500/30 text-amber-100 hover:bg-amber-500/50 border border-amber-400/50 disabled:opacity-30"
-          >
-            <Send className="size-4" />
-          </Button>
+          {/* Stop / Send button */}
+          {chatLoading ? (
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={() => {
+                playSound("ui_back");
+                stopChatGeneration();
+              }}
+              onMouseEnter={() => playSound("ui_hover")}
+              aria-label="Остановить генерацию ответа"
+              title="Остановить"
+              className="size-10 shrink-0 bg-rose-500/20 text-rose-200 hover:bg-rose-500/40 border border-rose-400/50"
+            >
+              <Square className="size-4" />
+            </Button>
+          ) : (
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={handleSend}
+              onMouseEnter={() => playSound("ui_hover")}
+              disabled={!input.trim() && !pendingImage}
+              aria-label="Отправить сообщение"
+              title="Отправить"
+              className="size-10 shrink-0 bg-amber-500/30 text-amber-100 hover:bg-amber-500/50 border border-amber-400/50 disabled:opacity-30"
+            >
+              <Send className="size-4" />
+            </Button>
+          )}
         </div>
         <div className="mt-1 flex justify-between text-[11px] text-slate-600">
           <span className="hidden sm:inline">Esc — к списку экипажа</span>

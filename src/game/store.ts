@@ -212,12 +212,18 @@ interface GameState {
     message: string,
     options?: { image?: string; imageCaption?: string }
   ) => Promise<void>;
+  /** Abort an in-flight chat response; keeps the partial text already received */
+  stopChatGeneration: () => void;
+  /** Resend the last user message of a character's chat */
+  resendLastChatMessage: (characterId: string) => Promise<void>;
   clearChatHistory: (characterId: string) => void;
   /** Currently selected character for the chat screen */
   chatSelectedId: string | null;
   setChatSelected: (characterId: string | null) => void;
   /** Async indicator for chat requests */
   chatLoading: boolean;
+  /** Generation number bumped on every request/stop to ignore stale stream updates */
+  chatGeneration: number;
 
   // Toasts
   pushToast: (text: string, tone?: Toast["tone"]) => void;
@@ -281,6 +287,9 @@ function pruneChatHistory(messages: ChatMessage[]): ChatMessage[] {
   return pruned;
 }
 
+/** AbortController for the in-flight chat request (module-level, not persisted) */
+let chatAbortController: AbortController | null = null;
+
 export const useGame = create<GameState>()(
   persist(
     (set, get) => ({
@@ -293,6 +302,7 @@ export const useGame = create<GameState>()(
       enemy: null,
       chatSelectedId: null,
       chatLoading: false,
+      chatGeneration: 0,
       playerShield: 0,
       cooldowns: {},
       enemyWeakenTurns: 0,
@@ -876,6 +886,36 @@ export const useGame = create<GameState>()(
         delete newHistory[characterId];
         set({ save: { ...s, chatHistory: newHistory } });
       },
+
+      stopChatGeneration: () => {
+        // Abort the fetch; the stream loop sees the abort and keeps partial text
+        chatAbortController?.abort();
+      },
+
+      resendLastChatMessage: async (characterId) => {
+        const s = get().save;
+        if (!s || get().chatLoading) return;
+        const hist = s.chatHistory[characterId] ?? [];
+        // Find the last user message (skipping a trailing partial assistant reply)
+        let lastUserIdx = -1;
+        for (let i = hist.length - 1; i >= 0; i--) {
+          if (hist[i].role === "user") {
+            lastUserIdx = i;
+            break;
+          }
+        }
+        if (lastUserIdx === -1) return;
+        const msg = hist[lastUserIdx];
+        // Remove the last user message and everything after it
+        const truncated = hist.slice(0, lastUserIdx);
+        set({
+          save: { ...s, chatHistory: { ...s.chatHistory, [characterId]: truncated } },
+        });
+        await get().sendChatMessage(characterId, msg.content, {
+          image: msg.image,
+          imageCaption: msg.imageCaption,
+        });
+      },
 sendChatMessage: async (characterId, message, options) => {
         const state = get();
         if (!state.save) return;
@@ -908,6 +948,29 @@ sendChatMessage: async (characterId, message, options) => {
         };
         set({ save: saveWithUserMsg, chatLoading: true });
 
+        // Abort support: a new request invalidates the previous controller
+        chatAbortController?.abort();
+        const controller = new AbortController();
+        chatAbortController = controller;
+        // Bump generation — stale stream updates from a previous request are ignored
+        const generation = get().chatGeneration + 1;
+        set({ chatGeneration: generation });
+        const isStale = () => get().chatGeneration !== generation;
+
+        /** Apply a partial/full assistant text to the last message of the history */
+        const applyAssistantText = (text: string) => {
+          const s = get().save;
+          if (!s) return;
+          const hist = s.chatHistory[characterId] ?? [];
+          if (hist.length === 0 || hist[hist.length - 1].role !== "assistant") return;
+          const updated = [...hist];
+          updated[updated.length - 1] = {
+            ...updated[updated.length - 1],
+            content: text,
+          };
+          set({ save: { ...s, chatHistory: { ...s.chatHistory, [characterId]: updated } } });
+        };
+
         try {
           // Build history for the API: only role + content (skip image-bearing messages
           // since the API needs string content, and we can't replay old images cheaply)
@@ -932,6 +995,7 @@ sendChatMessage: async (characterId, message, options) => {
               image: options?.image,
               imageCaption: options?.imageCaption,
             }),
+            signal: controller.signal,
           });
 
           if (!res.ok) {
@@ -963,7 +1027,7 @@ sendChatMessage: async (characterId, message, options) => {
                 content: "",
                 ts: Date.now(),
               };
-              let sAfter = get().save;
+              const sAfter = get().save;
               if (!sAfter) return;
               set({
                 save: {
@@ -978,47 +1042,51 @@ sendChatMessage: async (characterId, message, options) => {
                 },
               });
 
-              // Read stream chunks
+              // Read stream chunks with a line buffer: SSE events may split
+              // across network chunks, so only parse complete "\n"-terminated lines
+              let lineBuffer = "";
+              let aborted = false;
               while (true) {
                 const { done, value } = await reader.read();
                 if (done) break;
-                const text = decoder.decode(value, { stream: true });
-                // Parse SSE lines
-                const lines = text.split("\n");
+                if (isStale()) {
+                  aborted = true;
+                  break;
+                }
+                lineBuffer += decoder.decode(value, { stream: true });
+                const lines = lineBuffer.split("\n");
+                // Keep the last (possibly incomplete) segment in the buffer
+                lineBuffer = lines.pop() ?? "";
                 for (const line of lines) {
                   if (line.startsWith("data: ")) {
                     try {
                       const data = JSON.parse(line.slice(6));
                       if (data.chunk) {
                         fullText += data.chunk;
-                        // Update the AI message content progressively
-                        sAfter = get().save;
-                        if (!sAfter) break;
-                        const hist = sAfter.chatHistory[characterId] ?? [];
-                        if (hist.length > 0) {
-                          const updated = [...hist];
-                          updated[updated.length - 1] = {
-                            ...updated[updated.length - 1],
-                            content: fullText,
-                          };
-                          set({
-                            save: {
-                              ...sAfter,
-                              chatHistory: {
-                                ...sAfter.chatHistory,
-                                [characterId]: updated,
-                              },
-                            },
-                          });
-                        }
+                        if (!isStale()) applyAssistantText(fullText);
                       }
                       if (data.fullText) {
                         fullText = data.fullText;
+                        if (!isStale()) applyAssistantText(fullText);
                       }
                     } catch {}
                   }
                 }
               }
+              // Flush any final buffered line (stream may end without a trailing \n)
+              if (!aborted && !isStale() && lineBuffer.startsWith("data: ")) {
+                try {
+                  const data = JSON.parse(lineBuffer.slice(6));
+                  if (data.chunk) fullText += data.chunk;
+                  if (data.fullText) fullText = data.fullText;
+                } catch {}
+              }
+            }
+
+            // Stale request (user sent a new one / pressed stop earlier): leave history alone
+            if (isStale()) {
+              set({ chatLoading: false });
+              return;
             }
 
             aiContent = fullText || CHARACTERS.find((c) => c.id === characterId)?.chatGreeting || "…";
@@ -1056,6 +1124,11 @@ sendChatMessage: async (characterId, message, options) => {
               CHARACTERS.find((c) => c.id === characterId)?.chatGreeting ??
               "…";
 
+            if (isStale()) {
+              set({ chatLoading: false });
+              return;
+            }
+
             const aiMsg: ChatMessage = {
               role: "assistant",
               content: aiContent,
@@ -1080,6 +1153,25 @@ sendChatMessage: async (characterId, message, options) => {
             });
           }
         } catch (e) {
+          // User-initiated stop: keep whatever partial text arrived, no error toast
+          if (controller.signal.aborted) {
+            // Drop the placeholder message if nothing streamed in yet
+            const sAborted = get().save;
+            if (sAborted) {
+              const hist = sAborted.chatHistory[characterId] ?? [];
+              const last = hist[hist.length - 1];
+              if (last && last.role === "assistant" && !last.content) {
+                set({
+                  save: {
+                    ...sAborted,
+                    chatHistory: { ...sAborted.chatHistory, [characterId]: hist.slice(0, -1) },
+                  },
+                });
+              }
+            }
+            set({ chatLoading: false });
+            return;
+          }
           console.error("Chat request failed:", e);
           set({ chatLoading: false });
           const reason = e instanceof Error ? e.message : "";
@@ -1089,6 +1181,11 @@ sendChatMessage: async (characterId, message, options) => {
               : "Связь с экипажем прервана",
             "bad"
           );
+        } finally {
+          // Clear the controller if this request is still the active one
+          if (chatAbortController === controller) {
+            chatAbortController = null;
+          }
         }
       },
 
